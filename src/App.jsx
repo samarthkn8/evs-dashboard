@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import mqtt from 'mqtt';
 import {
   Droplets,
   Sprout,
@@ -11,14 +12,12 @@ import {
   Home,
   Bell,
   AlertTriangle,
-  CheckCircle2,
   Wifi,
   WifiOff,
   Gauge,
   Clock,
   Play,
   Pause,
-  RefreshCw,
   ShieldAlert,
   Thermometer,
   Sun,
@@ -134,14 +133,7 @@ function MoistureGauge({ value, sensorFault, lowThreshold }) {
     <div className="flex flex-col items-center justify-center py-2">
       <div className="relative w-52 h-52 flex items-center justify-center">
         <svg className="w-52 h-52 -rotate-90" viewBox="0 0 200 200">
-          <circle
-            cx="100"
-            cy="100"
-            r={radius}
-            fill="none"
-            stroke="#e2e8f0"
-            strokeWidth="16"
-          />
+          <circle cx="100" cy="100" r={radius} fill="none" stroke="#e2e8f0" strokeWidth="16" />
           <circle
             cx="100"
             cy="100"
@@ -152,21 +144,17 @@ function MoistureGauge({ value, sensorFault, lowThreshold }) {
             strokeLinecap="round"
             strokeDasharray={circumference}
             strokeDashoffset={offset}
-            className="transition-all duration-700 ease-out"
+            className="transition-all duration-500 ease-out"
           />
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
           <span className={`text-4xl font-extrabold tracking-tight ${status.text}`}>
             {sensorFault ? 'ERR' : `${clamped.toFixed(1)}%`}
           </span>
-          <span className="text-xs font-medium text-slate-500 mt-1">
-            Volumetric Moisture
-          </span>
+          <span className="text-xs font-medium text-slate-500 mt-1">Volumetric Moisture</span>
         </div>
       </div>
-      <span
-        className={`mt-2 px-3 py-1 rounded-full text-xs font-semibold border ${status.badge}`}
-      >
+      <span className={`mt-2 px-3 py-1 rounded-full text-xs font-semibold border ${status.badge}`}>
         {status.label}
       </span>
       <div className="w-full grid grid-cols-3 gap-2 mt-4 text-center text-[11px] font-medium">
@@ -191,18 +179,25 @@ export default function App() {
   const [alertsDrawerOpen, setAlertsDrawerOpen] = useState(false);
   const [isRunning, setIsRunning] = useState(true);
   const [simSpeed, setSimSpeed] = useState(1);
-  const [dataSource, setDataSource] = useState('simulated'); // 'simulated' | 'hardware'
+
+  // 'simulated' (local browser engine) | 'hardware' (live Wokwi / ESP32 MQTT)
+  const [dataSource, setDataSource] = useState('hardware');
+  const [mqttStatus, setMqttStatus] = useState('disconnected'); // disconnected | connecting | connected | error
+  const [lastPacketTime, setLastPacketTime] = useState(null);
+  const mqttClientRef = useRef(null);
 
   const [hardwareConfig, setHardwareConfig] = useState({
-    protocol: 'MQTT',
-    endpoint: 'wss://broker.hivemq.com:8884/mqtt',
-    topic: 'campus/nursery/bed01/telemetry',
+    protocol: 'MQTT (WSS)',
+    endpoint: 'wss://broker.emqx.io:8084/mqtt',
+    topic: 'bmsitm/samartha/verdantsense/telemetry',
+    cmdTopic: 'bmsitm/samartha/verdantsense/cmd',
     deviceId: 'ESP32-GARDEN-NODE-01',
-    pollInterval: 2000,
   });
 
   const [sim, setSim] = useState({
     moisture: 34.5,
+    rawAdc: 2772,
+    rssi: -61,
     autoMode: true,
     pumpOn: false,
     lowThreshold: 30,
@@ -217,24 +212,16 @@ export default function App() {
     sunlightLux: 620,
     dailyWaterLiters: 13.4,
     waterSavedLiters: 24.6,
-    lastIrrigation: 'Today, 07:18 AM',
+    lastIrrigation: 'Awaiting telemetry',
     history: buildInitialHistory(),
     alerts: [
       {
         id: 1,
         type: 'info',
-        title: 'System Initialized',
-        message: 'Simulated sensor feed active for Campus Nursery Bed #1.',
+        title: 'System Ready',
+        message: 'Listening for live Wokwi / ESP32 MQTT telemetry on broker.emqx.io.',
         time: getTimeStr(),
         read: false,
-      },
-      {
-        id: 2,
-        type: 'success',
-        title: 'Morning Irrigation Complete',
-        message: 'Soil moisture restored to 61.2%. Pump switched OFF automatically.',
-        time: '07:18:42 AM',
-        read: true,
       },
     ],
   });
@@ -257,7 +244,157 @@ export default function App() {
     ].slice(0, 25);
   };
 
-  // Closed-loop simulation engine
+  // ---------- LIVE MQTT CONNECTION (WOKWI / ESP32 <-> VERCEL) ----------
+  useEffect(() => {
+    if (dataSource !== 'hardware') {
+      if (mqttClientRef.current) {
+        mqttClientRef.current.end(true);
+        mqttClientRef.current = null;
+      }
+      setMqttStatus('disconnected');
+      return;
+    }
+
+    setMqttStatus('connecting');
+    const client = mqtt.connect(hardwareConfig.endpoint, {
+      clientId: `VerdantSense-Web-${Math.random().toString(16).slice(2, 10)}`,
+      clean: true,
+      connectTimeout: 8000,
+      reconnectPeriod: 3000,
+    });
+    mqttClientRef.current = client;
+
+    client.on('connect', () => {
+      setMqttStatus('connected');
+      client.subscribe(hardwareConfig.topic, (err) => {
+        if (!err) {
+          setSim((prev) => ({
+            ...prev,
+            alerts: addAlertToList(
+              prev.alerts,
+              'success',
+              'MQTT Broker Connected',
+              `Subscribed to ${hardwareConfig.topic}. Turn the Wokwi knobs to stream live data.`
+            ),
+          }));
+        }
+      });
+    });
+
+    client.on('reconnect', () => setMqttStatus('connecting'));
+    client.on('error', () => setMqttStatus('error'));
+    client.on('close', () => setMqttStatus('disconnected'));
+
+    client.on('message', (_topic, message) => {
+      try {
+        const data = JSON.parse(message.toString());
+        const nowLabel = getTimeStr();
+        setLastPacketTime(nowLabel);
+
+        setSim((prev) => {
+          const fault = data.sensor_status === 'FAULT_OPEN_CIRCUIT' || data.soil_moisture_pct === null;
+          const nextMoisture = fault ? prev.moisture : Number(data.soil_moisture_pct);
+          const nextPumpOn = data.pump_5v_relay === 'ON';
+          const nextAuto = data.control_mode === 'AUTO';
+          const nextTank =
+            typeof data.reservoir_pct === 'number' ? data.reservoir_pct : prev.tankLevel;
+          let alerts = prev.alerts;
+
+          if (data.alert && data.alert !== 'NONE') {
+            const alertMap = {
+              PUMP_ACTIVATED_DRY_SOIL: [
+                'warning',
+                'ESP32: 5V Pump Activated',
+                `Soil dropped to ${nextMoisture.toFixed(1)}%. Closed-loop pump ON.`,
+              ],
+              HEALTHY_MOISTURE_RESTORED: [
+                'success',
+                'ESP32: Healthy Moisture Restored',
+                `Soil reached ${nextMoisture.toFixed(1)}%. Pump OFF + cooldown active.`,
+              ],
+              SENSOR_FAULT_CUTOFF: [
+                'danger',
+                'ESP32: Sensor Connection Failure',
+                'ADC open-circuit (4095) detected. Pump forced OFF.',
+              ],
+              LOW_TANK_LOCK: [
+                'danger',
+                'ESP32: Low Water Supply Lock',
+                `Reservoir at ${nextTank}%. Dry-run protection disabled pump.`,
+              ],
+              MAX_RUNTIME_CUTOFF: [
+                'warning',
+                'ESP32: Max Runtime Cutoff',
+                'Pump paused to prevent overheating; cooldown started.',
+              ],
+              MANUAL_PUMP_ON: ['info', 'ESP32: Manual Pump ON', '5V relay energized via remote command.'],
+              MANUAL_PUMP_OFF: ['info', 'ESP32: Manual Pump OFF', '5V relay stopped via remote command.'],
+            };
+            const mapped = alertMap[data.alert];
+            if (mapped) {
+              alerts = addAlertToList(alerts, mapped[0], mapped[1], mapped[2]);
+            }
+          }
+
+          const nextHistory = fault
+            ? prev.history
+            : [
+                ...prev.history.slice(-23),
+                {
+                  time: nowLabel,
+                  moisture: nextMoisture,
+                  pump: nextPumpOn ? 100 : 0,
+                },
+              ];
+
+          return {
+            ...prev,
+            moisture: nextMoisture,
+            rawAdc: typeof data.adc_raw === 'number' ? data.adc_raw : prev.rawAdc,
+            rssi: typeof data.rssi === 'number' ? data.rssi : prev.rssi,
+            sensorFault: fault,
+            pumpOn: nextPumpOn,
+            autoMode: nextAuto,
+            lowThreshold:
+              typeof data.low_threshold === 'number' ? data.low_threshold : prev.lowThreshold,
+            highThreshold:
+              typeof data.high_threshold === 'number' ? data.high_threshold : prev.highThreshold,
+            tankLevel: nextTank,
+            pumpRuntime: typeof data.runtime_s === 'number' ? data.runtime_s : prev.pumpRuntime,
+            cooldownRemaining:
+              typeof data.cooldown_s === 'number' ? data.cooldown_s : prev.cooldownRemaining,
+            dailyWaterLiters:
+              typeof data.daily_water_liters === 'number'
+                ? data.daily_water_liters
+                : prev.dailyWaterLiters,
+            waterSavedLiters:
+              typeof data.water_saved_liters === 'number'
+                ? data.water_saved_liters
+                : prev.waterSavedLiters,
+            lastIrrigation:
+              nextPumpOn && !prev.pumpOn ? `ESP32 Live, ${nowLabel}` : prev.lastIrrigation,
+            history: nextHistory,
+            alerts,
+          };
+        });
+      } catch (err) {
+        console.error('Invalid MQTT JSON payload:', err);
+      }
+    });
+
+    return () => {
+      client.end(true);
+      mqttClientRef.current = null;
+    };
+  }, [dataSource, hardwareConfig.endpoint, hardwareConfig.topic]);
+
+  const sendMqttCommand = (command) => {
+    if (mqttClientRef.current && mqttClientRef.current.connected) {
+      mqttClientRef.current.publish(hardwareConfig.cmdTopic, command);
+    }
+  };
+
+  // ---------- LOCAL BROWSER SIMULATION ENGINE (FALLBACK MODE) ----------
   useEffect(() => {
     if (!isRunning || dataSource !== 'simulated') return;
 
@@ -279,7 +416,6 @@ export default function App() {
 
         const nowLabel = getTimeStr();
 
-        // Fail-safe: Analog sensor disconnect
         if (prev.sensorFault) {
           if (pumpOn) {
             pumpOn = false;
@@ -291,20 +427,11 @@ export default function App() {
               'Analog hygrometer offline. 5V submersible pump forced OFF for safety.'
             );
           }
-          return {
-            ...prev,
-            pumpOn,
-            pumpRuntime,
-            alerts,
-          };
+          return { ...prev, pumpOn, pumpRuntime, alerts };
         }
 
-        // Cooldown countdown
-        if (cooldownRemaining > 0) {
-          cooldownRemaining -= 1;
-        }
+        if (cooldownRemaining > 0) cooldownRemaining -= 1;
 
-        // Dry-run reservoir safety interlock
         if (pumpOn && tankLevel <= 10) {
           pumpOn = false;
           pumpRuntime = 0;
@@ -316,7 +443,6 @@ export default function App() {
           );
         }
 
-        // Closed-loop automatic irrigation logic
         if (prev.autoMode) {
           if (!pumpOn && moisture < prev.lowThreshold && cooldownRemaining === 0 && tankLevel > 10) {
             pumpOn = true;
@@ -327,12 +453,6 @@ export default function App() {
               'warning',
               `Soil Moisture Below ${prev.lowThreshold}%`,
               `Moisture dropped to ${moisture.toFixed(1)}%. Triggering closed-loop irrigation.`
-            );
-            alerts = addAlertToList(
-              alerts,
-              'info',
-              '5V Water Pump Activated',
-              'Submersible pump turned ON automatically until target moisture is restored.'
             );
           } else if (pumpOn && moisture >= prev.highThreshold) {
             pumpOn = false;
@@ -348,7 +468,6 @@ export default function App() {
           }
         }
 
-        // Runtime limit safety protection
         if (pumpOn) {
           pumpRuntime += 1;
           if (pumpRuntime >= prev.maxRuntimeSec) {
@@ -359,40 +478,28 @@ export default function App() {
               alerts,
               'warning',
               'Max Pump Runtime Cutoff',
-              `Pump paused after ${prev.maxRuntimeSec}s continuous run. ${prev.cooldownSec}s cooldown active.`
+              `Pump paused after ${prev.maxRuntimeSec}s continuous run.`
             );
           }
         }
 
-        // Moisture & reservoir physics
         if (pumpOn) {
           moisture = Math.min(95, +(moisture + 3.9 + (Math.random() * 0.8 - 0.3)).toFixed(1));
           dailyWaterLiters = +(dailyWaterLiters + 0.14).toFixed(2);
           tankLevel = Math.max(0, +(tankLevel - 0.8).toFixed(1));
-          if (tankLevel <= 18 && prev.tankLevel > 18) {
-            alerts = addAlertToList(
-              alerts,
-              'warning',
-              'Low Water Supply Warning',
-              `Nursery water tank is at ${tankLevel.toFixed(0)}%. Schedule a refill soon.`
-            );
-          }
         } else {
           moisture = Math.max(8, +(moisture - (1.1 + Math.random() * 0.45)).toFixed(1));
         }
 
         const nextHistory = [
           ...history.slice(-23),
-          {
-            time: nowLabel,
-            moisture,
-            pump: pumpOn ? 100 : 0,
-          },
+          { time: nowLabel, moisture, pump: pumpOn ? 100 : 0 },
         ];
 
         return {
           ...prev,
           moisture,
+          rawAdc: Math.round(3600 - (moisture / 100) * 2400),
           pumpOn,
           pumpRuntime,
           cooldownRemaining,
@@ -410,28 +517,33 @@ export default function App() {
     return () => clearInterval(timer);
   }, [isRunning, simSpeed, dataSource]);
 
-  // User Actions
+  // ---------- USER ACTIONS (WORK IN BOTH LIVE MQTT & SIMULATED MODES) ----------
   const toggleAutoMode = () => {
-    setSim((prev) => {
-      const nextAuto = !prev.autoMode;
-      return {
-        ...prev,
-        autoMode: nextAuto,
-        alerts: addAlertToList(
-          prev.alerts,
-          'info',
-          nextAuto ? 'Automatic Mode Enabled' : 'Manual Override Enabled',
-          nextAuto
-            ? `Closed-loop control active (<${prev.lowThreshold}% ON / >=${prev.highThreshold}% OFF).`
-            : 'Pump can now be toggled manually for demonstration.'
-        ),
-      };
-    });
+    const nextAuto = !sim.autoMode;
+    if (dataSource === 'hardware') {
+      sendMqttCommand(nextAuto ? 'AUTO' : 'MANUAL');
+    }
+    setSim((prev) => ({
+      ...prev,
+      autoMode: nextAuto,
+      alerts: addAlertToList(
+        prev.alerts,
+        'info',
+        nextAuto ? 'Automatic Mode Enabled' : 'Manual Override Enabled',
+        nextAuto
+          ? `Closed-loop control active (<${prev.lowThreshold}% ON / >=${prev.highThreshold}% OFF).`
+          : 'Pump can now be toggled manually.'
+      ),
+    }));
   };
 
   const toggleManualPump = () => {
+    if (sim.autoMode) return;
+    if (dataSource === 'hardware') {
+      sendMqttCommand(sim.pumpOn ? 'OFF' : 'ON');
+      return;
+    }
     setSim((prev) => {
-      if (prev.autoMode) return prev;
       if (prev.sensorFault) {
         return {
           ...prev,
@@ -464,12 +576,17 @@ export default function App() {
           prev.alerts,
           'info',
           nextOn ? 'Manual Pump Activated' : 'Manual Pump Stopped',
-          nextOn
-            ? '5V submersible pump turned ON via Manual Control.'
-            : '5V submersible pump turned OFF manually.'
+          nextOn ? '5V pump turned ON via Manual Control.' : '5V pump turned OFF manually.'
         ),
       };
     });
+  };
+
+  const updateThresholds = (nextLow, nextHigh) => {
+    setSim((p) => ({ ...p, lowThreshold: nextLow, highThreshold: nextHigh }));
+    if (dataSource === 'hardware') {
+      sendMqttCommand(`THRESH:${nextLow},${nextHigh}`);
+    }
   };
 
   const triggerDrySpell = () => {
@@ -481,7 +598,7 @@ export default function App() {
         prev.alerts,
         'warning',
         'Demo: Dry Soil Injected',
-        'Simulated soil moisture dropped to 22.0% to demonstrate automatic pump activation.'
+        'Simulated soil moisture dropped to 22.0% to demonstrate automatic watering.'
       ),
     }));
   };
@@ -499,7 +616,7 @@ export default function App() {
           nextFault ? 'danger' : 'success',
           nextFault ? 'Sensor Connection Failure' : 'Sensor Reconnected',
           nextFault
-            ? 'Simulated open-circuit on A0 analog hygrometer pin. Pump safety cutoff engaged.'
+            ? 'Simulated open-circuit on analog hygrometer pin. Pump safety cutoff engaged.'
             : 'Analog soil hygrometer telemetry restored.'
         ),
       };
@@ -535,10 +652,7 @@ export default function App() {
   };
 
   const markAllRead = () => {
-    setSim((prev) => ({
-      ...prev,
-      alerts: prev.alerts.map((a) => ({ ...a, read: true })),
-    }));
+    setSim((prev) => ({ ...prev, alerts: prev.alerts.map((a) => ({ ...a, read: true })) }));
   };
 
   const unreadCount = sim.alerts.filter((a) => !a.read).length;
@@ -560,17 +674,13 @@ export default function App() {
     { id: 'about', label: 'About Project', icon: Info },
   ];
 
-  // Raw ADC value simulated from 0-4095 (ESP32 12-bit ADC: drier = higher voltage)
-  const simulatedAdc = sim.sensorFault
-    ? 4095
-    : Math.round(3600 - (sim.moisture / 100) * 2400);
+  const displayedAdc = sim.sensorFault ? 4095 : sim.rawAdc;
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-emerald-50/70 via-white to-teal-50/50 text-slate-800 flex flex-col">
       {/* TOP UTILITY & NAVIGATION BAR */}
       <header className="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-emerald-100 shadow-sm">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-          {/* Brand */}
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2">
           <div
             onClick={() => setActivePage('home')}
             className="flex items-center gap-2.5 cursor-pointer shrink-0"
@@ -588,7 +698,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Desktop Navigation */}
           <nav className="hidden lg:flex items-center gap-1">
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -610,35 +719,42 @@ export default function App() {
             })}
           </nav>
 
-          {/* Right Controls: Simulation Badge, Play/Pause, Alerts */}
+          {/* Right Controls: Live ESP32 MQTT vs Simulated Toggle */}
           <div className="flex items-center gap-2">
-            {/* Data Source Pill */}
             <button
               onClick={() =>
-                setDataSource((d) => (d === 'simulated' ? 'hardware' : 'simulated'))
+                setDataSource((d) => (d === 'hardware' ? 'simulated' : 'hardware'))
               }
-              title="Toggle between Simulated Sensor Feed and Hardware API/MQTT mode"
-              className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
-                dataSource === 'simulated'
-                  ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+              title="Click to switch between Live Wokwi/ESP32 MQTT and Browser Simulation"
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                dataSource === 'hardware'
+                  ? mqttStatus === 'connected'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                    : 'bg-sky-50 text-sky-800 border-sky-200 hover:bg-sky-100'
+                  : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
               }`}
             >
               <span
                 className={`w-2 h-2 rounded-full ${
-                  dataSource === 'simulated' ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'
+                  dataSource === 'hardware'
+                    ? mqttStatus === 'connected'
+                      ? 'bg-emerald-500 animate-pulse'
+                      : 'bg-sky-500 animate-pulse'
+                    : 'bg-amber-500 animate-pulse'
                 }`}
               />
-              {dataSource === 'simulated' ? 'Simulated Sensor' : 'Hardware API Ready'}
+              {dataSource === 'hardware'
+                ? mqttStatus === 'connected'
+                  ? 'ESP32 MQTT Live'
+                  : 'Connecting MQTT...'
+                : 'Browser Sim'}
             </button>
 
-            {/* Sim Play/Pause + Speed */}
             {dataSource === 'simulated' && (
               <div className="hidden md:flex items-center bg-slate-100 rounded-lg p-0.5 border border-slate-200">
                 <button
                   onClick={() => setIsRunning((r) => !r)}
                   className="p-1.5 rounded-md hover:bg-white text-slate-700 cursor-pointer"
-                  title={isRunning ? 'Pause Simulation' : 'Resume Simulation'}
                 >
                   {isRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                 </button>
@@ -658,14 +774,12 @@ export default function App() {
               </div>
             )}
 
-            {/* Notifications Button */}
             <button
               onClick={() => {
                 setAlertsDrawerOpen(true);
                 markAllRead();
               }}
               className="relative p-2 rounded-xl bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200 transition cursor-pointer"
-              aria-label="Open Alerts"
             >
               <Bell className="w-4 h-4" />
               {unreadCount > 0 && (
@@ -675,7 +789,6 @@ export default function App() {
               )}
             </button>
 
-            {/* Mobile Menu Button */}
             <button
               onClick={() => setMobileNavOpen((o) => !o)}
               className="lg:hidden p-2 rounded-xl bg-slate-100 text-slate-700 hover:bg-slate-200 cursor-pointer"
@@ -685,7 +798,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Navigation Drawer */}
         {mobileNavOpen && (
           <div className="lg:hidden bg-white border-t border-emerald-100 px-4 py-3 grid grid-cols-2 gap-2">
             {navItems.map((item) => {
@@ -723,21 +835,19 @@ export default function App() {
         >
           <AlertTriangle className="w-4 h-4 shrink-0" />
           {sim.sensorFault ? (
-            <span>
-              CRITICAL: Analog Soil Hygrometer disconnected (A0 fault). Pump forced OFF.
-            </span>
+            <span>CRITICAL: Analog Soil Hygrometer disconnected (ADC 4095). Pump forced OFF.</span>
           ) : sim.tankLevel <= 10 ? (
             <span>
               LOW RESERVOIR ({sim.tankLevel.toFixed(0)}%): Pump locked to prevent dry-run damage.
             </span>
           ) : (
             <span>
-              LOW MOISTURE ALERT ({sim.moisture.toFixed(1)}% &lt; {sim.lowThreshold}% threshold):{' '}
+              LOW MOISTURE ALERT ({sim.moisture.toFixed(1)}% &lt; {sim.lowThreshold}%):{' '}
               {sim.pumpOn
                 ? '5V Submersible Pump actively watering Nursery Bed #1.'
                 : sim.autoMode
-                ? 'Waiting for safety cooldown before pump activation.'
-                : 'Manual mode active — switch pump ON from Irrigation Control.'}
+                ? 'Cooldown active before next watering cycle.'
+                : 'Manual mode active — toggle pump from Irrigation Control.'}
             </span>
           )}
         </div>
@@ -748,7 +858,6 @@ export default function App() {
         {/* ==================== 1. HOME PAGE ==================== */}
         {activePage === 'home' && (
           <div className="space-y-8">
-            {/* Hero Section */}
             <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-900 via-emerald-800 to-green-900 text-white p-8 sm:p-12 shadow-xl">
               <div className="max-w-3xl relative z-10">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 border border-white/20 text-emerald-100 text-xs font-semibold mb-5">
@@ -759,10 +868,10 @@ export default function App() {
                   IoT-Based Soil Moisture Tracking System for Campus Gardens
                 </h1>
                 <p className="mt-4 text-emerald-100 text-base sm:text-lg leading-relaxed">
-                  Real-time telemetry pairing an analog soil hygrometer sensor with a low-power
-                  microcontroller node and a 5V submersible pump. Watering activates automatically
-                  below <strong>30% soil hydration</strong> and halts at <strong>60%</strong>,
-                  eliminating over-watering across open campus nursery beds.
+                  Real-time telemetry pairing an analog soil hygrometer sensor with an ESP32
+                  microcontroller and 5V submersible pump. Watering triggers automatically below{' '}
+                  <strong>30% soil hydration</strong> and halts at <strong>60%</strong>, linked live
+                  over MQTT to your Wokwi circuit or physical ESP32 hardware.
                 </p>
                 <div className="mt-7 flex flex-wrap gap-3">
                   <button
@@ -777,13 +886,12 @@ export default function App() {
                     className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-emerald-700/70 border border-emerald-400/40 text-white font-semibold text-sm hover:bg-emerald-700 transition cursor-pointer"
                   >
                     <Sliders className="w-4 h-4" />
-                    Irrigation Controls & Demo
+                    Irrigation Controls
                   </button>
                 </div>
               </div>
             </section>
 
-            {/* Quick Live Snapshot Strip */}
             <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white rounded-2xl p-5 border border-emerald-100 shadow-sm">
                 <div className="text-xs font-semibold text-slate-500 uppercase">
@@ -793,17 +901,21 @@ export default function App() {
                   <span className={`text-3xl font-extrabold ${soilCategory.color}`}>
                     {sim.sensorFault ? 'ERR' : `${sim.moisture.toFixed(1)}%`}
                   </span>
-                  <span className={`text-xs font-semibold px-2.5 py-1 rounded-full border ${soilCategory.bg}`}>
+                  <span
+                    className={`text-xs font-semibold px-2.5 py-1 rounded-full border ${soilCategory.bg}`}
+                  >
                     {soilCategory.label}
                   </span>
                 </div>
               </div>
               <div className="bg-white rounded-2xl p-5 border border-emerald-100 shadow-sm">
-                <div className="text-xs font-semibold text-slate-500 uppercase">
-                  5V Water Pump
-                </div>
+                <div className="text-xs font-semibold text-slate-500 uppercase">5V Water Pump</div>
                 <div className="mt-2 flex items-center justify-between">
-                  <span className={`text-3xl font-extrabold ${sim.pumpOn ? 'text-emerald-600' : 'text-slate-700'}`}>
+                  <span
+                    className={`text-3xl font-extrabold ${
+                      sim.pumpOn ? 'text-emerald-600' : 'text-slate-700'
+                    }`}
+                  >
                     {sim.pumpOn ? 'ON' : 'OFF'}
                   </span>
                   <span className="text-xs text-slate-500 font-medium">
@@ -820,47 +932,46 @@ export default function App() {
                     {sim.waterSavedLiters.toFixed(1)} L
                   </span>
                   <span className="text-xs font-semibold text-emerald-700 bg-emerald-50 px-2 py-1 rounded-full">
-                    ~64% reduction
+                    ~64% saved
                   </span>
                 </div>
               </div>
               <div className="bg-white rounded-2xl p-5 border border-emerald-100 shadow-sm">
                 <div className="text-xs font-semibold text-slate-500 uppercase">
-                  Telemetry Mode
+                  Telemetry Source
                 </div>
                 <div className="mt-2 flex items-center justify-between">
                   <span className="text-lg font-bold text-slate-800">
-                    {dataSource === 'simulated' ? 'Simulated Feed' : 'Hardware API'}
+                    {dataSource === 'hardware' ? 'ESP32 MQTT' : 'Browser Sim'}
                   </span>
                   <Radio className="w-5 h-5 text-emerald-600" />
                 </div>
               </div>
             </section>
 
-            {/* Core Architecture Highlights */}
             <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {[
                 {
                   icon: Activity,
-                  title: 'Real-Time Hygrometer Tracking',
-                  desc: 'Continuous analog moisture sampling with hysteresis thresholds (<30% ON, >=60% OFF) to prevent rapid relay chatter.',
+                  title: 'Live Two-Way MQTT Telemetry',
+                  desc: 'Streams real 12-bit ADC readings from Wokwi or a physical ESP32 over WSS MQTT and sends mode/pump commands straight back.',
                 },
                 {
                   icon: ShieldAlert,
-                  title: 'Built-In Safety Interlocks',
-                  desc: 'Protects the 5V submersible pump with max runtime cutoffs, cooldown timers, reservoir dry-run detection, and sensor fault fail-safes.',
+                  title: 'Hardware Safety Interlocks',
+                  desc: 'Protects the 5V submersible pump with max runtime cutoffs, cooldown timers, reservoir dry-run detection, and open-circuit sensor cutoffs.',
                 },
                 {
                   icon: Database,
-                  title: 'ESP32 / MQTT Ready Architecture',
-                  desc: 'Runs a realistic physics simulator for exhibition demos and switches cleanly to live ESP32 REST/MQTT JSON telemetry when hardware is wired.',
+                  title: 'UN SDG Water Analytics',
+                  desc: 'Tracks daily, weekly, and 6-month water savings (~64% efficiency gain) mapped directly to UN SDG 6.4.1 and 6.4.2.',
                 },
               ].map((card) => {
                 const Icon = card.icon;
                 return (
                   <div
                     key={card.title}
-                    className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm hover:shadow-md transition"
+                    className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm"
                   >
                     <div className="w-11 h-11 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center mb-4">
                       <Icon className="w-5 h-5" />
@@ -883,17 +994,23 @@ export default function App() {
                   Live Nursery Bed Dashboard
                 </h1>
                 <p className="text-sm text-slate-500">
-                  Node: <span className="font-mono font-semibold">{hardwareConfig.deviceId}</span> •
-                  Open Campus Nursery Bed #1
+                  Node: <span className="font-mono font-semibold">{hardwareConfig.deviceId}</span> •{' '}
+                  {dataSource === 'hardware'
+                    ? lastPacketTime
+                      ? `Last ESP32 packet: ${lastPacketTime}`
+                      : 'Start Wokwi simulation to receive live ESP32 packets'
+                    : 'Running local browser physics simulator'}
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                <button
-                  onClick={triggerDrySpell}
-                  className="px-3.5 py-2 rounded-xl bg-amber-100 text-amber-900 hover:bg-amber-200 text-xs font-bold transition cursor-pointer"
-                >
-                  Simulate Dry Soil (22%)
-                </button>
+                {dataSource === 'simulated' && (
+                  <button
+                    onClick={triggerDrySpell}
+                    className="px-3.5 py-2 rounded-xl bg-amber-100 text-amber-900 hover:bg-amber-200 text-xs font-bold transition cursor-pointer"
+                  >
+                    Simulate Dry Soil (22%)
+                  </button>
+                )}
                 <button
                   onClick={() => setActivePage('control')}
                   className="px-3.5 py-2 rounded-xl bg-emerald-700 text-white hover:bg-emerald-800 text-xs font-bold transition cursor-pointer"
@@ -903,9 +1020,7 @@ export default function App() {
               </div>
             </div>
 
-            {/* KPI Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              {/* Pump Status */}
               <div className="bg-white rounded-2xl p-5 border border-emerald-100 shadow-sm">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-500 uppercase">
@@ -919,7 +1034,7 @@ export default function App() {
                     <Power className="w-5 h-5" />
                   </div>
                 </div>
-                <div className="mt-3 flex items-center gap-2">
+                <div className="mt-3">
                   <span
                     className={`text-2xl font-extrabold ${
                       sim.pumpOn ? 'text-emerald-700' : 'text-slate-700'
@@ -937,7 +1052,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Daily Consumption */}
               <div className="bg-white rounded-2xl p-5 border border-emerald-100 shadow-sm">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-500 uppercase">
@@ -958,7 +1072,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Water Saved */}
               <div className="bg-white rounded-2xl p-5 border border-emerald-100 shadow-sm">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-500 uppercase">
@@ -976,7 +1089,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Last Irrigation */}
               <div className="bg-white rounded-2xl p-5 border border-emerald-100 shadow-sm">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-500 uppercase">
@@ -991,19 +1103,18 @@ export default function App() {
                 </div>
                 <div className="mt-2 text-xs text-slate-500">
                   ADC Reading:{' '}
-                  <span className="font-mono font-semibold text-slate-700">{simulatedAdc}</span>{' '}
+                  <span className="font-mono font-semibold text-slate-700">{displayedAdc}</span>{' '}
                   (12-bit)
                 </div>
               </div>
             </div>
 
-            {/* Gauge + Live Moisture Trend Chart */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <div className="lg:col-span-4 bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm flex flex-col justify-between">
                 <div className="flex items-center justify-between mb-2">
                   <h2 className="font-bold text-slate-900">Live Soil Moisture</h2>
                   <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
-                    Pin A0
+                    GPIO 34
                   </span>
                 </div>
                 <MoistureGauge
@@ -1016,22 +1127,20 @@ export default function App() {
               <div className="lg:col-span-8 bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <div>
-                    <h2 className="font-bold text-slate-900">
-                      Real-Time Moisture Telemetry (%)
-                    </h2>
+                    <h2 className="font-bold text-slate-900">Real-Time Moisture Telemetry (%)</h2>
                     <p className="text-xs text-slate-500">
-                      Red dashed line = {sim.lowThreshold}% trigger • Green dashed line ={' '}
-                      {sim.highThreshold}% cutoff
+                      Red line = {sim.lowThreshold}% trigger • Green line = {sim.highThreshold}%
+                      cutoff
                     </p>
                   </div>
-                  <span
-                    className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
-                      isRunning
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : 'bg-slate-100 text-slate-600'
-                    }`}
-                  >
-                    {isRunning ? `Live • ${simSpeed}x` : 'Paused'}
+                  <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    {dataSource === 'hardware'
+                      ? mqttStatus === 'connected'
+                        ? 'ESP32 Live Stream'
+                        : 'Connecting...'
+                      : isRunning
+                      ? `Simulated • ${simSpeed}x`
+                      : 'Paused'}
                   </span>
                 </div>
                 <div className="h-72 w-full">
@@ -1046,13 +1155,7 @@ export default function App() {
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                       <XAxis dataKey="time" tick={{ fontSize: 11 }} stroke="#64748b" />
                       <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} stroke="#64748b" unit="%" />
-                      <Tooltip
-                        contentStyle={{
-                          borderRadius: '12px',
-                          border: '1px solid #d1fae5',
-                          fontSize: '12px',
-                        }}
-                      />
+                      <Tooltip />
                       <ReferenceLine
                         y={sim.lowThreshold}
                         stroke="#ef4444"
@@ -1090,7 +1193,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Bottom Strip: Microclimate Readings + Recent Alerts */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               <div className="lg:col-span-5 bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm">
                 <h2 className="font-bold text-slate-900 mb-4">Live Sensor Readings</h2>
@@ -1121,9 +1223,9 @@ export default function App() {
                   </div>
                   <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">
                     <div className="flex items-center gap-2 text-xs text-slate-600">
-                      <Zap className="w-4 h-4 text-emerald-700" /> Node Voltage
+                      <Zap className="w-4 h-4 text-emerald-700" /> Wi-Fi RSSI
                     </div>
-                    <div className="mt-1.5 text-xl font-bold text-slate-900">4.96 V</div>
+                    <div className="mt-1.5 text-xl font-bold text-slate-900">{sim.rssi} dBm</div>
                   </div>
                 </div>
               </div>
@@ -1183,7 +1285,6 @@ export default function App() {
               </p>
             </div>
 
-            {/* Summary KPIs */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white rounded-2xl p-5 border border-emerald-100 shadow-sm">
                 <div className="text-xs font-semibold text-slate-500 uppercase">
@@ -1217,17 +1318,12 @@ export default function App() {
               </div>
             </div>
 
-            {/* Charts */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Weekly Comparison */}
               <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm">
                 <h2 className="font-bold text-slate-900">
                   Weekly Water Usage: Traditional vs. IoT (Litres)
                 </h2>
-                <p className="text-xs text-slate-500 mb-4">
-                  Closed-loop watering eliminates redundant daily hosing cycles
-                </p>
-                <div className="h-72">
+                <div className="h-72 mt-4">
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={WEEKLY_WATER_DATA}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
@@ -1235,32 +1331,18 @@ export default function App() {
                       <YAxis tick={{ fontSize: 12 }} stroke="#64748b" unit="L" />
                       <Tooltip />
                       <Legend />
-                      <Bar
-                        dataKey="traditional"
-                        name="Traditional Watering (L)"
-                        fill="#cbd5e1"
-                        radius={[6, 6, 0, 0]}
-                      />
-                      <Bar
-                        dataKey="iot"
-                        name="IoT Smart Irrigation (L)"
-                        fill="#16a34a"
-                        radius={[6, 6, 0, 0]}
-                      />
+                      <Bar dataKey="traditional" name="Traditional (L)" fill="#cbd5e1" radius={[6, 6, 0, 0]} />
+                      <Bar dataKey="iot" name="IoT Smart (L)" fill="#16a34a" radius={[6, 6, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 </div>
               </div>
 
-              {/* Monthly Trend */}
               <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm">
                 <h2 className="font-bold text-slate-900">
                   6-Month Consumption & Savings Trend (Litres)
                 </h2>
-                <p className="text-xs text-slate-500 mb-4">
-                  Cumulative monthly water savings across campus garden nursery beds
-                </p>
-                <div className="h-72">
+                <div className="h-72 mt-4">
                   <ResponsiveContainer width="100%" height="100%">
                     <LineChart data={MONTHLY_TREND_DATA}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
@@ -1268,28 +1350,9 @@ export default function App() {
                       <YAxis tick={{ fontSize: 12 }} stroke="#64748b" unit="L" />
                       <Tooltip />
                       <Legend />
-                      <Line
-                        type="monotone"
-                        dataKey="traditionalLiters"
-                        name="Traditional (L)"
-                        stroke="#94a3b8"
-                        strokeWidth={2}
-                      />
-                      <Line
-                        type="monotone"
-                        dataKey="iotLiters"
-                        name="IoT Smart (L)"
-                        stroke="#15803d"
-                        strokeWidth={3}
-                      />
-                      <Line
-                        type="monotone"
-                        dataKey="savedLiters"
-                        name="Water Saved (L)"
-                        stroke="#0d9488"
-                        strokeWidth={2.5}
-                        strokeDasharray="5 5"
-                      />
+                      <Line type="monotone" dataKey="traditionalLiters" name="Traditional (L)" stroke="#94a3b8" strokeWidth={2} />
+                      <Line type="monotone" dataKey="iotLiters" name="IoT Smart (L)" stroke="#15803d" strokeWidth={3} />
+                      <Line type="monotone" dataKey="savedLiters" name="Water Saved (L)" stroke="#0d9488" strokeWidth={2.5} strokeDasharray="5 5" />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
@@ -1304,49 +1367,45 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h1 className="text-2xl font-extrabold text-slate-900">
-                  Hardware & IoT Node Diagnostics
+                  Hardware & ESP32 MQTT Diagnostics
                 </h1>
                 <p className="text-sm text-slate-500">
-                  Live component health and ESP32/Arduino API integration configuration.
+                  Live component health and two-way MQTT WebSocket bridge configuration.
                 </p>
               </div>
-              <button
-                onClick={toggleSensorFault}
-                className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
-                  sim.sensorFault
-                    ? 'bg-emerald-700 text-white hover:bg-emerald-800'
-                    : 'bg-red-100 text-red-700 hover:bg-red-200'
-                }`}
-              >
-                {sim.sensorFault ? 'Restore Analog Sensor' : 'Simulate Sensor Failure'}
-              </button>
+              {dataSource === 'simulated' && (
+                <button
+                  onClick={toggleSensorFault}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    sim.sensorFault
+                      ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                      : 'bg-red-100 text-red-700 hover:bg-red-200'
+                  }`}
+                >
+                  {sim.sensorFault ? 'Restore Analog Sensor' : 'Simulate Sensor Failure'}
+                </button>
+              )}
             </div>
 
-            {/* 4 Core Hardware Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {/* Hygrometer */}
               <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm">
                 <div className="flex items-start justify-between">
                   <div className="flex items-center gap-3">
                     <div
                       className={`w-11 h-11 rounded-xl flex items-center justify-center ${
-                        sim.sensorFault
-                          ? 'bg-red-100 text-red-600'
-                          : 'bg-emerald-100 text-emerald-700'
+                        sim.sensorFault ? 'bg-red-100 text-red-600' : 'bg-emerald-100 text-emerald-700'
                       }`}
                     >
                       <Activity className="w-5 h-5" />
                     </div>
                     <div>
                       <h3 className="font-bold text-slate-900">Analog Soil Hygrometer Sensor</h3>
-                      <p className="text-xs text-slate-500">Capacitive / YL-69 Probe • Pin A0</p>
+                      <p className="text-xs text-slate-500">ESP32 ADC1_CH6 • GPIO 34</p>
                     </div>
                   </div>
                   <span
                     className={`px-2.5 py-1 rounded-full text-xs font-bold ${
-                      sim.sensorFault
-                        ? 'bg-red-100 text-red-700'
-                        : 'bg-emerald-100 text-emerald-800'
+                      sim.sensorFault ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-800'
                     }`}
                   >
                     {sim.sensorFault ? 'DISCONNECTED' : 'ONLINE'}
@@ -1355,7 +1414,7 @@ export default function App() {
                 <div className="mt-4 grid grid-cols-3 gap-2 text-xs bg-slate-50 p-3 rounded-xl">
                   <div>
                     <div className="text-slate-500">Raw ADC</div>
-                    <div className="font-mono font-bold text-slate-800">{simulatedAdc}</div>
+                    <div className="font-mono font-bold text-slate-800">{displayedAdc}</div>
                   </div>
                   <div>
                     <div className="text-slate-500">Calibrated</div>
@@ -1370,7 +1429,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Microcontroller */}
               <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm">
                 <div className="flex items-start justify-between">
                   <div className="flex items-center gap-3">
@@ -1378,53 +1436,50 @@ export default function App() {
                       <Cpu className="w-5 h-5" />
                     </div>
                     <div>
-                      <h3 className="font-bold text-slate-900">Low-Power Microcontroller Node</h3>
-                      <p className="text-xs text-slate-500">ESP32-WROOM / Arduino Uno WiFi</p>
+                      <h3 className="font-bold text-slate-900">ESP32 Microcontroller Node</h3>
+                      <p className="text-xs text-slate-500">ESP32-DevKitC-v4 (Wokwi / Physical)</p>
                     </div>
                   </div>
                   <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
-                    CONNECTED
+                    {dataSource === 'hardware' && mqttStatus === 'connected' ? 'LIVE' : 'STANDBY'}
                   </span>
                 </div>
                 <div className="mt-4 grid grid-cols-3 gap-2 text-xs bg-slate-50 p-3 rounded-xl">
                   <div>
-                    <div className="text-slate-500">Firmware</div>
-                    <div className="font-mono font-bold text-slate-800">v2.1.4</div>
+                    <div className="text-slate-500">Device ID</div>
+                    <div className="font-mono font-bold text-slate-800 truncate">
+                      {hardwareConfig.deviceId}
+                    </div>
                   </div>
                   <div>
-                    <div className="text-slate-500">Signal RSSI</div>
-                    <div className="font-bold text-slate-800">-61 dBm</div>
+                    <div className="text-slate-500">Wi-Fi RSSI</div>
+                    <div className="font-bold text-slate-800">{sim.rssi} dBm</div>
                   </div>
                   <div>
-                    <div className="text-slate-500">Power Mode</div>
-                    <div className="font-bold text-slate-800">Active Low-W</div>
+                    <div className="text-slate-500">Last Packet</div>
+                    <div className="font-bold text-slate-800">{lastPacketTime || 'Waiting'}</div>
                   </div>
                 </div>
               </div>
 
-              {/* 5V Submersible Pump */}
               <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm">
                 <div className="flex items-start justify-between">
                   <div className="flex items-center gap-3">
                     <div
                       className={`w-11 h-11 rounded-xl flex items-center justify-center ${
-                        sim.pumpOn
-                          ? 'bg-sky-100 text-sky-700'
-                          : 'bg-slate-100 text-slate-600'
+                        sim.pumpOn ? 'bg-sky-100 text-sky-700' : 'bg-slate-100 text-slate-600'
                       }`}
                     >
                       <Droplets className="w-5 h-5" />
                     </div>
                     <div>
                       <h3 className="font-bold text-slate-900">5V Submersible Water Pump</h3>
-                      <p className="text-xs text-slate-500">Optocoupler Relay Channel 1 • GPIO 26</p>
+                      <p className="text-xs text-slate-500">Optocoupler Relay • GPIO 26</p>
                     </div>
                   </div>
                   <span
                     className={`px-2.5 py-1 rounded-full text-xs font-bold ${
-                      sim.pumpOn
-                        ? 'bg-sky-100 text-sky-800'
-                        : 'bg-slate-100 text-slate-700'
+                      sim.pumpOn ? 'bg-sky-100 text-sky-800' : 'bg-slate-100 text-slate-700'
                     }`}
                   >
                     {sim.pumpOn ? 'RUNNING' : 'IDLE'}
@@ -1446,92 +1501,54 @@ export default function App() {
                 </div>
               </div>
 
-              {/* IoT Communication */}
               <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm">
                 <div className="flex items-start justify-between">
                   <div className="flex items-center gap-3">
                     <div className="w-11 h-11 rounded-xl bg-teal-100 text-teal-700 flex items-center justify-center">
-                      {dataSource === 'simulated' ? (
+                      {mqttStatus === 'connected' || dataSource === 'simulated' ? (
                         <Wifi className="w-5 h-5" />
                       ) : (
                         <WifiOff className="w-5 h-5" />
                       )}
                     </div>
                     <div>
-                      <h3 className="font-bold text-slate-900">IoT Communication Link</h3>
-                      <p className="text-xs text-slate-500">
-                        {dataSource === 'simulated'
-                          ? 'Simulated Telemetry Bus (Local Browser)'
-                          : `${hardwareConfig.protocol} Endpoint Configured`}
-                      </p>
+                      <h3 className="font-bold text-slate-900">IoT MQTT Communication Link</h3>
+                      <p className="text-xs text-slate-500">{hardwareConfig.endpoint}</p>
                     </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
-                    {dataSource === 'simulated' ? 'SIMULATED' : 'STANDBY'}
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                      dataSource === 'hardware' && mqttStatus === 'connected'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {dataSource === 'hardware' ? mqttStatus.toUpperCase() : 'BROWSER SIM'}
                   </span>
                 </div>
-                <div className="mt-4 grid grid-cols-3 gap-2 text-xs bg-slate-50 p-3 rounded-xl">
+                <div className="mt-4 grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl">
                   <div>
-                    <div className="text-slate-500">Protocol</div>
-                    <div className="font-bold text-slate-800">{hardwareConfig.protocol}</div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">Latency</div>
-                    <div className="font-bold text-slate-800">
-                      {dataSource === 'simulated' ? '12 ms' : 'Awaiting HW'}
+                    <div className="text-slate-500">Telemetry Topic</div>
+                    <div className="font-mono font-bold text-slate-800 truncate">
+                      {hardwareConfig.topic}
                     </div>
                   </div>
                   <div>
-                    <div className="text-slate-500">Format</div>
-                    <div className="font-mono font-bold text-slate-800">JSON</div>
+                    <div className="text-slate-500">Command Topic</div>
+                    <div className="font-mono font-bold text-slate-800 truncate">
+                      {hardwareConfig.cmdTopic}
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
 
-            {/* Hardware API / MQTT Integration Panel + Live Payload */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm space-y-4">
-                <h2 className="font-bold text-slate-900">
-                  Hardware Integration Bridge (ESP32 / Arduino)
-                </h2>
-                <p className="text-xs text-slate-600">
-                  Configure your live MQTT broker or REST endpoint when connecting the physical
-                  microcontroller node.
-                </p>
-                <div className="grid grid-cols-2 gap-3 text-sm">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">
-                      Protocol
-                    </label>
-                    <select
-                      value={hardwareConfig.protocol}
-                      onChange={(e) =>
-                        setHardwareConfig({ ...hardwareConfig, protocol: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm bg-white"
-                    >
-                      <option value="MQTT">MQTT (WebSockets)</option>
-                      <option value="REST API">HTTP REST API</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">
-                      Device ID
-                    </label>
-                    <input
-                      type="text"
-                      value={hardwareConfig.deviceId}
-                      onChange={(e) =>
-                        setHardwareConfig({ ...hardwareConfig, deviceId: e.target.value })
-                      }
-                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-mono"
-                    />
-                  </div>
-                </div>
+                <h2 className="font-bold text-slate-900">MQTT Broker Configuration</h2>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    Broker / API Endpoint URL
+                    Secure WebSocket Broker URL (WSS)
                   </label>
                   <input
                     type="text"
@@ -1544,7 +1561,7 @@ export default function App() {
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    MQTT Topic / Route
+                    Telemetry Subscribe Topic
                   </label>
                   <input
                     type="text"
@@ -1555,16 +1572,28 @@ export default function App() {
                     className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-mono"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Command Publish Topic
+                  </label>
+                  <input
+                    type="text"
+                    value={hardwareConfig.cmdTopic}
+                    onChange={(e) =>
+                      setHardwareConfig({ ...hardwareConfig, cmdTopic: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-mono"
+                  />
+                </div>
               </div>
 
-              {/* Live JSON Telemetry Inspector */}
               <div className="bg-slate-900 text-emerald-300 rounded-2xl p-6 shadow-sm flex flex-col justify-between">
                 <div className="flex items-center justify-between mb-3">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
                     Live Telemetry JSON Payload
                   </span>
                   <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">
-                    {dataSource === 'simulated' ? 'SIMULATED' : 'HARDWARE'}
+                    {dataSource === 'hardware' ? 'ESP32 MQTT' : 'SIMULATED'}
                   </span>
                 </div>
                 <pre className="text-xs font-mono leading-relaxed overflow-x-auto bg-slate-950/70 p-4 rounded-xl border border-slate-800">
@@ -1573,17 +1602,13 @@ export default function App() {
     device_id: hardwareConfig.deviceId,
     source: dataSource,
     sensor_status: sim.sensorFault ? 'FAULT_OPEN_CIRCUIT' : 'OK',
-    adc_raw: simulatedAdc,
+    adc_raw: displayedAdc,
     soil_moisture_pct: sim.sensorFault ? null : sim.moisture,
     pump_5v_relay: sim.pumpOn ? 'ON' : 'OFF',
     control_mode: sim.autoMode ? 'AUTO' : 'MANUAL',
-    thresholds: {
-      on_below: sim.lowThreshold,
-      off_at: sim.highThreshold,
-    },
+    thresholds: { on_below: sim.lowThreshold, off_at: sim.highThreshold },
     reservoir_pct: sim.tankLevel,
     daily_water_liters: sim.dailyWaterLiters,
-    timestamp: new Date().toISOString(),
   },
   null,
   2
@@ -1602,19 +1627,19 @@ export default function App() {
                 Closed-Loop Irrigation Control Center
               </h1>
               <p className="text-sm text-slate-500">
-                Switch between Automatic closed-loop mode and Manual override, tune thresholds, or
-                trigger exhibition demo scenarios.
+                {dataSource === 'hardware'
+                  ? 'Commands published here control your live Wokwi / ESP32 relay over MQTT in real time.'
+                  : 'Running in local Browser Simulation mode.'}
               </p>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* Mode & Manual Switch */}
               <div className="lg:col-span-6 bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm space-y-6">
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="font-bold text-slate-900 text-lg">Operating Mode</h2>
                     <p className="text-xs text-slate-500">
-                      Automatic mode follows hysteresis rules; Manual allows direct demonstration.
+                      Automatic follows hysteresis rules; Manual overrides the 5V relay directly.
                     </p>
                   </div>
                   <button
@@ -1629,7 +1654,6 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Big Pump Status & Manual Control Button */}
                 <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4">
                   <div className="flex items-center gap-4">
                     <div
@@ -1649,7 +1673,8 @@ export default function App() {
                         {sim.pumpOn ? 'PUMP RUNNING' : 'PUMP STOPPED'}
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5">
-                        Soil Moisture: <strong>{sim.sensorFault ? 'ERR' : `${sim.moisture.toFixed(1)}%`}</strong>
+                        Soil Moisture:{' '}
+                        <strong>{sim.sensorFault ? 'ERR' : `${sim.moisture.toFixed(1)}%`}</strong>
                       </div>
                     </div>
                   </div>
@@ -1668,16 +1693,6 @@ export default function App() {
                   </button>
                 </div>
 
-                {sim.autoMode && (
-                  <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-100 rounded-xl p-3">
-                    <strong>Closed-Loop Rule Active:</strong> Pump turns <strong>ON</strong> when
-                    soil moisture drops below <strong>{sim.lowThreshold}%</strong> and turns{' '}
-                    <strong>OFF</strong> once moisture reaches <strong>{sim.highThreshold}%</strong>
-                    . Switch to Manual mode to override the pump directly.
-                  </p>
-                )}
-
-                {/* Threshold & Safety Sliders */}
                 <div className="space-y-4 pt-2 border-t border-slate-100">
                   <div>
                     <div className="flex justify-between text-xs font-semibold mb-1">
@@ -1689,12 +1704,10 @@ export default function App() {
                       min="15"
                       max="45"
                       value={sim.lowThreshold}
-                      onChange={(e) =>
-                        setSim((p) => ({
-                          ...p,
-                          lowThreshold: Math.min(Number(e.target.value), p.highThreshold - 10),
-                        }))
-                      }
+                      onChange={(e) => {
+                        const nextLow = Math.min(Number(e.target.value), sim.highThreshold - 10);
+                        updateThresholds(nextLow, sim.highThreshold);
+                      }}
                       className="w-full accent-emerald-700"
                     />
                   </div>
@@ -1708,109 +1721,65 @@ export default function App() {
                       min="50"
                       max="85"
                       value={sim.highThreshold}
-                      onChange={(e) =>
-                        setSim((p) => ({
-                          ...p,
-                          highThreshold: Math.max(Number(e.target.value), p.lowThreshold + 10),
-                        }))
-                      }
+                      onChange={(e) => {
+                        const nextHigh = Math.max(Number(e.target.value), sim.lowThreshold + 10);
+                        updateThresholds(sim.lowThreshold, nextHigh);
+                      }}
                       className="w-full accent-emerald-700"
                     />
-                  </div>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <div className="flex justify-between text-xs font-semibold mb-1">
-                        <span className="text-slate-700">Max Pump Runtime</span>
-                        <span>{sim.maxRuntimeSec}s</span>
-                      </div>
-                      <input
-                        type="range"
-                        min="10"
-                        max="60"
-                        value={sim.maxRuntimeSec}
-                        onChange={(e) =>
-                          setSim((p) => ({ ...p, maxRuntimeSec: Number(e.target.value) }))
-                        }
-                        className="w-full accent-emerald-700"
-                      />
-                    </div>
-                    <div>
-                      <div className="flex justify-between text-xs font-semibold mb-1">
-                        <span className="text-slate-700">Cooldown Delay</span>
-                        <span>{sim.cooldownSec}s</span>
-                      </div>
-                      <input
-                        type="range"
-                        min="4"
-                        max="30"
-                        value={sim.cooldownSec}
-                        onChange={(e) =>
-                          setSim((p) => ({ ...p, cooldownSec: Number(e.target.value) }))
-                        }
-                        className="w-full accent-emerald-700"
-                      />
-                    </div>
                   </div>
                 </div>
               </div>
 
-              {/* Exhibition Demo Simulator */}
               <div className="lg:col-span-6 bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm space-y-5">
                 <div>
                   <h2 className="font-bold text-slate-900 text-lg">
-                    Exhibition Fault & Scenario Simulator
+                    {dataSource === 'hardware'
+                      ? 'Live Wokwi / ESP32 Safety Interlocks'
+                      : 'Exhibition Fault & Scenario Simulator'}
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Use these one-click test scenarios while presenting to judges to prove safety
-                    interlocks work in real time.
+                    {dataSource === 'hardware'
+                      ? 'Turn the TOP knob in Wokwi all the way right to test Sensor Fault, or turn the BOTTOM knob below 10% to test Dry-Run Lock.'
+                      : 'One-click browser fault tests when hardware is disconnected.'}
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <button
-                    onClick={triggerDrySpell}
-                    className="p-4 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-left transition cursor-pointer"
-                  >
-                    <div className="font-bold text-sm text-amber-900">1. Trigger Dry Soil</div>
-                    <div className="text-xs text-amber-800 mt-1">
-                      Drops moisture to 22% so automatic watering starts immediately.
-                    </div>
-                  </button>
+                {dataSource === 'simulated' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      onClick={triggerDrySpell}
+                      className="p-4 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-left transition cursor-pointer"
+                    >
+                      <div className="font-bold text-sm text-amber-900">1. Trigger Dry Soil</div>
+                      <div className="text-xs text-amber-800 mt-1">Drops moisture to 22%.</div>
+                    </button>
+                    <button
+                      onClick={toggleSensorFault}
+                      className="p-4 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-left transition cursor-pointer"
+                    >
+                      <div className="font-bold text-sm text-red-900">
+                        2. {sim.sensorFault ? 'Restore Sensor' : 'Simulate Sensor Failure'}
+                      </div>
+                      <div className="text-xs text-red-800 mt-1">Tests ADC open-circuit cutoff.</div>
+                    </button>
+                    <button
+                      onClick={triggerLowTank}
+                      className="p-4 rounded-xl border border-orange-200 bg-orange-50 hover:bg-orange-100 text-left transition cursor-pointer"
+                    >
+                      <div className="font-bold text-sm text-orange-900">3. Low Water Tank (9%)</div>
+                      <div className="text-xs text-orange-800 mt-1">Triggers dry-run lock.</div>
+                    </button>
+                    <button
+                      onClick={refillTank}
+                      className="p-4 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-left transition cursor-pointer"
+                    >
+                      <div className="font-bold text-sm text-emerald-900">4. Refill Water Tank</div>
+                      <div className="text-xs text-emerald-800 mt-1">Restores tank to 96%.</div>
+                    </button>
+                  </div>
+                )}
 
-                  <button
-                    onClick={toggleSensorFault}
-                    className="p-4 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-left transition cursor-pointer"
-                  >
-                    <div className="font-bold text-sm text-red-900">
-                      2. {sim.sensorFault ? 'Restore Sensor' : 'Simulate Sensor Failure'}
-                    </div>
-                    <div className="text-xs text-red-800 mt-1">
-                      Tests fail-safe pump cutoff if the analog hygrometer disconnects.
-                    </div>
-                  </button>
-
-                  <button
-                    onClick={triggerLowTank}
-                    className="p-4 rounded-xl border border-orange-200 bg-orange-50 hover:bg-orange-100 text-left transition cursor-pointer"
-                  >
-                    <div className="font-bold text-sm text-orange-900">3. Low Water Tank (9%)</div>
-                    <div className="text-xs text-orange-800 mt-1">
-                      Demonstrates dry-run protection locking the 5V submersible pump.
-                    </div>
-                  </button>
-
-                  <button
-                    onClick={refillTank}
-                    className="p-4 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-left transition cursor-pointer"
-                  >
-                    <div className="font-bold text-sm text-emerald-900">4. Refill Water Tank</div>
-                    <div className="text-xs text-emerald-800 mt-1">
-                      Restores reservoir level to 96% and clears low-water lock.
-                    </div>
-                  </button>
-                </div>
-
-                {/* Active Interlocks Status */}
                 <div className="bg-slate-50 rounded-xl p-4 border border-slate-200 space-y-2.5 text-xs">
                   <div className="font-bold text-slate-800 uppercase tracking-wider">
                     Safety Interlock Status
@@ -1858,7 +1827,7 @@ export default function App() {
           <div className="space-y-6">
             <div className="bg-white rounded-3xl p-8 border border-emerald-100 shadow-sm">
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 text-emerald-800 text-xs font-bold mb-3">
-                <Sprout className="w-3.5 h-3.5" /> Project Documentation
+                <Sprout className="w-3.5 h-3.5" /> BCS506 Mini Project — BMSIT&amp;M
               </div>
               <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900">
                 IoT-Based Soil Moisture Tracking System for Campus Gardens
@@ -1870,59 +1839,11 @@ export default function App() {
                 when soil hydration values drop below a predefined 30% threshold, cutting down on
                 daily water wastage.
               </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm space-y-3">
-                <h2 className="font-bold text-slate-900 text-lg">Closed-Loop Working Principle</h2>
-                <ol className="list-decimal list-inside space-y-2 text-sm text-slate-600">
-                  <li>
-                    The <strong>analog soil hygrometer</strong> continuously measures soil moisture
-                    voltage and feeds it to the microcontroller ADC pin.
-                  </li>
-                  <li>
-                    The microcontroller converts raw ADC values into calibrated moisture percentage
-                    (0–100%) and publishes JSON telemetry via Wi-Fi / MQTT.
-                  </li>
-                  <li>
-                    <strong>Hysteresis Decision Rule:</strong> If moisture falls{' '}
-                    <strong>below 30%</strong>, the relay energizes the{' '}
-                    <strong>5V submersible pump</strong>.
-                  </li>
-                  <li>
-                    Once soil hydration reaches <strong>60%</strong>, the pump shuts OFF
-                    automatically and enters cooldown protection.
-                  </li>
-                  <li>
-                    Safety watchdogs halt the pump immediately on max runtime limits, low water
-                    supply, or analog sensor failure.
-                  </li>
-                </ol>
-              </div>
-
-              <div className="bg-white rounded-2xl p-6 border border-emerald-100 shadow-sm space-y-3">
-                <h2 className="font-bold text-slate-900 text-lg">Hardware & Software Stack</h2>
-                <div className="grid grid-cols-2 gap-3 text-sm">
-                  <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-100">
-                    <div className="font-bold text-emerald-900">Hardware Layer</div>
-                    <ul className="mt-1.5 space-y-1 text-xs text-slate-600">
-                      <li>• Analog Soil Hygrometer Sensor</li>
-                      <li>• ESP32 / Arduino Microcontroller</li>
-                      <li>• 5V Submersible Water Pump</li>
-                      <li>• 5V Single-Channel Relay Module</li>
-                    </ul>
-                  </div>
-                  <div className="p-3 rounded-xl bg-teal-50/70 border border-teal-100">
-                    <div className="font-bold text-teal-900">Web & Telemetry Stack</div>
-                    <ul className="mt-1.5 space-y-1 text-xs text-slate-600">
-                      <li>• React.js + Vite Frontend</li>
-                      <li>• Tailwind CSS Modern UI</li>
-                      <li>• Recharts Live Telemetry Graphs</li>
-                      <li>• MQTT / REST JSON Ready</li>
-                    </ul>
-                  </div>
-                </div>
-              </div>
+              <p className="mt-3 text-xs text-slate-500">
+                <strong>Team:</strong> Samartha N K (1BY24CS247), Nishan Babu (1BY24CS185), Malini R
+                (1TE24CS159) • <strong>Guide:</strong> Prof. Keerthi P, Assistant Professor, Dept.
+                of CSE
+              </p>
             </div>
           </div>
         )}
@@ -1970,10 +1891,9 @@ export default function App() {
         </div>
       )}
 
-      {/* FOOTER */}
       <footer className="border-t border-emerald-100 bg-white/80 py-4 text-center text-xs text-slate-500">
-        VerdantSense IoT • Closed-Loop Soil Moisture Tracking System for Campus Gardens •{' '}
-        {dataSource === 'simulated' ? 'Running Simulated Sensor Engine' : 'Hardware API Mode'}
+        VerdantSense IoT • BMSIT&amp;M CSE Mini Project •{' '}
+        {dataSource === 'hardware' ? `ESP32 MQTT (${mqttStatus})` : 'Browser Simulation Mode'}
       </footer>
     </div>
   );
